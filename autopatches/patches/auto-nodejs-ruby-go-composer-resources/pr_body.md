@@ -1,7 +1,7 @@
 
 This is an ***automated*** patch to automatically use the new nodejs/ruby/go/composer resources from YunoHost 12.1
 
-Please check https://doc.yunohost.org/packaging/manifest/resources/ for further documentation
+Please check https://doc.yunohost.org/fr/dev/packaging/resources for further documentation
 
 In addition, this PR also removes empty `_common.sh` (if they only contain empty lines and comments)
 
