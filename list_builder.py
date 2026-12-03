@@ -98,10 +98,26 @@ def build_base_catalog(
                 __build_app_dict, zip(catalog.items(), repeat(cache_path))
             )
 
-            for result in tqdm.tqdm(tasks, total=len(catalog.keys()), ascii=" ·#"):
-                if result is not None:
-                    name, info = result
-                    result_dict[name] = info
+            progress = tqdm.tqdm(None, total=len(catalog.keys()), ascii=" ·#")
+            try:
+                while True:
+                    # Walk each item of the iterator manually, so that we can catch exceptions returned by
+                    # multiprocessing
+                    try:
+                        result = next(tasks)
+                        if result is not None:
+                            name, info = result
+                            result_dict[name] = info
+                    except StopIteration:
+                        break
+                    except Exception as err:
+                        # Unfortunately there is no way to know which task caused the error
+                        logging.error("[List builder] Error while processing task: %s", err)
+                        continue
+
+                    progress.update()
+            finally:
+                progress.close()
 
     return result_dict
 
