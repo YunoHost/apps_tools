@@ -346,17 +346,63 @@ def security_notice_for(command: dict) -> str:
     )
 
 
-def append_security_notice(path: Path, notice: str) -> bool:
+def append_pre_upgrade_message(path: Path, message: str) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    if notice in existing:
+    if message in existing:
         return False
 
     with path.open("a", encoding="utf-8") as stream:
         if existing:
             stream.write("\n")
-        stream.write(notice)
+        stream.write(message)
     return True
+
+
+def update_pr_branch(
+    repo: Repo,
+    repository: str,
+    branch: str,
+    update,
+    attempts: int = 3,
+    remote_url: str | None = None,
+) -> bool:
+    assert repo.working_tree_dir is not None
+    worktree = Path(repo.working_tree_dir)
+    repo.remote().set_url(
+        remote_url
+        or f"https://{github_login()}:{github_token()}@github.com/{repository}"
+    )
+
+    for attempt in range(attempts):
+        repo.git.fetch("origin", branch)
+        repo.git.reset("--hard", f"origin/{branch}")
+
+        changed_path, commit_message = update(worktree)
+        if changed_path is None:
+            return False
+
+        repo.git.add(str(changed_path))
+        repo.index.commit(
+            commit_message,
+            author=Actor("yunohost-bot", "yunohost@yunohost.org"),
+        )
+
+        try:
+            repo.git.push(
+                "origin",
+                f"HEAD:refs/heads/{branch}",
+            )
+            return True
+        except GitCommandError:
+            if attempt + 1 == attempts:
+                raise
+            logging.info(
+                f"Concurrent update to {repository}:{branch}; retrying "
+                f"({attempt + 1}/{attempts - 1})"
+            )
+
+    return False
 
 
 def is_yunohost_apps_member(user: str) -> bool:
@@ -428,48 +474,63 @@ def add_security_advisory(request: Request, pr_infos: dict) -> HTTPResponse:
             )
             app_repo.git.checkout(branch)
 
-            base_manifest = tomlkit.loads(
-                app_repo.git.show(f"{base_revision}:manifest.toml")
-            )
-            manifest_file = folder / "manifest.toml"
-            manifest = tomlkit.load(manifest_file.open("r", encoding="utf-8"))
-            app_id = str(manifest["id"])
-            app_name = str(manifest["name"])
-            affected_version = str(base_manifest["version"])
-            fixed_in_version = str(manifest["version"])
+            security_metadata = {}
 
-            if str(base_manifest["id"]) != app_id:
-                raise ValueError("The app ID changed between the PR base and head.")
-            if affected_version == fixed_in_version:
-                raise ValueError(
-                    "The manifest version must change between the PR base and head."
+            def update_security_notice(worktree: Path):
+                base_manifest = tomlkit.loads(
+                    app_repo.git.show(f"{base_revision}:manifest.toml")
                 )
-            if "/" in fixed_in_version or fixed_in_version in {".", ".."}:
-                raise ValueError(
-                    "The fixed manifest version cannot safely be used as a file name."
+                manifest = tomlkit.load(
+                    (worktree / "manifest.toml").open("r", encoding="utf-8")
                 )
-            pre_upgrade_file = (
-                folder / "doc" / "PRE_UPGRADE.d" / f"{fixed_in_version}.md"
-            )
-            if append_security_notice(
-                pre_upgrade_file, security_notice_for(command)
-            ):
-                app_repo.git.add(str(pre_upgrade_file.relative_to(folder)))
-                app_repo.index.commit(
+                app_id = str(manifest["id"])
+                app_name = str(manifest["name"])
+                affected_version = str(base_manifest["version"])
+                fixed_in_version = str(manifest["version"])
+
+                if str(base_manifest["id"]) != app_id:
+                    raise ValueError("The app ID changed between the PR base and head.")
+                if affected_version == fixed_in_version:
+                    raise ValueError(
+                        "The manifest version must change between the PR base and head."
+                    )
+                if "/" in fixed_in_version or fixed_in_version in {".", ".."}:
+                    raise ValueError(
+                        "The fixed manifest version cannot safely be used as a file "
+                        "name."
+                    )
+
+                security_metadata.update(
+                    app_id=app_id,
+                    app_name=app_name,
+                    affected_version=affected_version,
+                    fixed_in_version=fixed_in_version,
+                )
+                pre_upgrade_file = (
+                    worktree / "doc" / "PRE_UPGRADE.d" / f"{fixed_in_version}.md"
+                )
+                if not append_pre_upgrade_message(
+                    pre_upgrade_file, security_notice_for(command)
+                ):
+                    return None, None
+                return (
+                    pre_upgrade_file.relative_to(worktree),
                     f"Add security advisory for {fixed_in_version}",
-                    author=Actor("yunohost-bot", "yunohost@yunohost.org"),
                 )
-                app_repo.remote().set_url(
-                    f"https://{github_login()}:{github_token()}@github.com/{repository}"
-                )
-                app_repo.remote().push(quiet=False, refspec=f"{branch}:{branch}")
+
+            update_pr_branch(
+                app_repo,
+                repository,
+                branch,
+                update_security_notice,
+            )
 
         catalog_pr_url = create_security_catalog_pr(
-            app_id=app_id,
-            app_name=app_name,
+            app_id=security_metadata["app_id"],
+            app_name=security_metadata["app_name"],
             command=command,
-            affected_version=affected_version,
-            fixed_in_version=fixed_in_version,
+            affected_version=security_metadata["affected_version"],
+            fixed_in_version=security_metadata["fixed_in_version"],
             source_pr_url=source_pr_url,
         )
     except ValueError as error:
@@ -497,7 +558,8 @@ def add_security_advisory(request: Request, pr_infos: dict) -> HTTPResponse:
     comment_on_issue(
         data["issue"]["comments_url"],
         f"Security advisory PR opened: {catalog_pr_url}\n\n"
-        f"A pre-upgrade security notice was added for `{fixed_in_version}`.",
+        "A pre-upgrade security notice was added for "
+        f"`{security_metadata['fixed_in_version']}`.",
     )
     return response.text("ok")
 
@@ -634,24 +696,22 @@ def add_changelog(request: Request, pr_infos: dict, changelog=None) -> HTTPRespo
         )
         repo.git.checkout(branch)
 
-        manifest_file = folder / "manifest.toml"
-        manifest = tomlkit.load(manifest_file.open("r", encoding="utf-8"))
-        version = manifest["version"]
+        def update_changelog(worktree: Path):
+            manifest = tomlkit.load(
+                (worktree / "manifest.toml").open("r", encoding="utf-8")
+            )
+            version = manifest["version"]
+            file = worktree / "doc" / "PRE_UPGRADE.d" / f"{version}.md"
+            message = f"{changelog}"
+            if not append_pre_upgrade_message(file, message):
+                return None, None
 
-        file = Path(f"{folder}/doc/PRE_UPGRADE.d/{version}.md")
-        file.parent.mkdir(parents=True, exist_ok=True)
+            return (
+                file.relative_to(worktree),
+                f"Add pre_upgrade message for {version}",
+            )
 
-        with open(file, "a") as f:
-            f.write(f"{changelog}")
-
-        repo.git.add(file)
-        repo.index.commit(
-            f"Add pre_upgrade message for {version}",
-            author=Actor("yunohost-bot", "yunohost@yunohost.org"),
-        )
-
-        logging.debug(f"Pushing {repository}")
-        repo.remote().push(quiet=False, all=True)
+        update_pr_branch(repo, repository, branch, update_changelog)
         return response.text("ok")
 
 
